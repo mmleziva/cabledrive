@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <xc.h>
+#include <pic16f876.h>
 #pragma config FOSC = HS
 #pragma config PWRTE = ON
 #pragma config WDTE = ON 
@@ -31,9 +32,12 @@
 #define PWMAX      0x40
 //#define ERRMAX      10
 #define ERRMAX      250
-#define MIN      0x1400     //  pro 0,7V min. akcelerator 
+#define MIN      0x1200     // osa y pro 0,7V min. akcelerator 
+#define MINHL    0x1000     // hladina (osa x) uzsí ne? y kvuli 45°  
 #define SILNA ((0x100 * 83) / 100)  //85% PWM
 #define NEJVETSI (0xff)     //100% PWM
+#define CEKINI (0x09) //pausa brzdy asi 0,15s
+#define EDGECEK (0x03) //puls asi 0,3s
 
 
         //16bit. slovo w=[H,L]
@@ -65,6 +69,23 @@ union
 }
 state,statepre;  
 
+union
+{
+    uint8_t B;
+    struct
+    {
+      uint8_t VPREDU: 1;    
+      uint8_t VZADU  : 1; 
+      uint8_t VPRAVO: 1; 
+      uint8_t VLEVO : 1; 
+      uint8_t OSA    :1; 
+      uint8_t HLADINA: 1; 
+      uint8_t CENTER: 1; 
+      uint8_t       : 1; 
+    };
+}
+knipl,kniplpre;  
+
 typedef union
 {
     uint8_t B;
@@ -81,15 +102,15 @@ typedef union
 }Bbits;
 Bbits timled;
 uint8_t svetlo,res,brzda ;          
-_Bool VPRED, VZAD, VLEVO, VPRAVO, BRZDA, OSA, VPREDPRE, VZADPRE, VLEVOPRE, VPRAVOPRE, BRZDAPRE, OSAPRE;
+_Bool  OTACENI, JIZDA, PRODLEVA, KMR, KML;
 _Bool FRELINK=0, COMOK= 0, PRIJATBYTE=0, BRZDENI, STOP;
 // _Bool PAUSE;// priznak pauza
 _Bool LBLIK, QBLIK;
 const uint8_t COP=0x41, ALT= 0xa5, ALTINV = (uint8_t)(~ALT), AA= 0xaa, AAINV= (uint8_t)(~AA);
 uint8_t in[8], set, res, film, ax , rychlost, rejd;//prom. fitru
-uint8_t i,k,j, prodleva,startime,bufout, bufin[BUFMAX];//krok programu, predch. krok,.., citac prodlevy 50 ms 
-uint8_t plyn,blik;//prepoctena hod. akc.do  pwm,  odmer. blik.LED, stav brzd. pedalu, citac po brzdeni
-uint16_t kniply,kniplx;//, naratim;;
+uint8_t i,k,j, startime,bufout, bufin[BUFMAX];//krok programu, predch. krok,.., citac prodlevy 50 ms 
+//uint8_t plyn,blik;//prepoctena hod. akc.do  pwm,  odmer. blik.LED, stav brzd. pedalu, citac po brzdeni
+int8_t cekej;
 word  kniplyfil, kniplxfil, jizda, zatoc;
 uint32_t timvyp;
 uint8_t *ptr, prijaty, vadnych=0;
@@ -105,13 +126,13 @@ inline _Bool  nastav(uint8_t *vstup, _Bool b)//funkce vraci 1 jen prave v moment
     return (pom.b0 && pom.b1 && !pom.b2 && !pom.b3);
 }
 
-inline void setPWM1(void)   //nastavi 6 hornich bitu PWM v CCPRXL a 2 spodni do CCPXCON 
+inline void setPWM_R(void)   //nastavi 6 hornich bitu PWM v CCPRXL a 2 spodni do CCPXCON 
 {
    CCPR1L = axpc.H;
    CCP1CON= axpc.L;
 }
 
-inline void setPWM2(void)   //nastavi 6 hornich bitu PWM v CCPRXL a 2 spodni do CCPXCON 
+inline void setPWM_L(void)   //nastavi 6 hornich bitu PWM v CCPRXL a 2 spodni do CCPXCON 
 {
    CCPR2L = axpc.H;
    CCP2CON= axpc.L;
@@ -144,98 +165,257 @@ inline void vystupy(void)   //ridi vystupy
        jizda.sigw = (int16_t)(kniplxfil.w - 0x8000);//poloha kniplu jako int16_t, + =vpred, -=vzad
        if(jizda.sigw > MIN)
        {
-           BRZDA= 0;
-           VZAD_R=0;
-           VZAD_L=0;
-           jizda.w<<=1;
-           rychlost= jizda.H;
+            knipl.HLADINA= 0;
+            knipl.VPREDU= 1;
+            knipl.VZADU= 0;
+            jizda.w<<=1;
+            rychlost= jizda.H;
        }
        else if(jizda.sigw < -(MIN))
        {
-           BRZDA= 0;
-           VZAD_R=1;
-           VZAD_L=1;
+           knipl.HLADINA= 0;
+           knipl.VPREDU= 0;
+           knipl.VZADU= 1;
            jizda.sigw= -jizda.sigw;
            jizda.w<<=1;
            rychlost= jizda.H;   //max. 0xff
        }
        else
        {
-           BRZDA= 1;
+           knipl.HLADINA= 1;
+           knipl.VPREDU= 0;
+           knipl.VZADU= 0;
+           rychlost= 0;
        }
        zatoc.sigw = (int16_t)(kniplyfil.w - 0x8000);    //poloha kniplu zataceni + = vlevo, -= vpravo
-       if(zatoc.sigw > MIN)
+       if(zatoc.sigw > MINHL)
        {
-           OSA= 0;
-           VPRAVO=0;
-           VLEVO=1;
+           knipl.OSA= 0;
+           knipl.VPRAVO=0;
+           knipl.VLEVO=1;
            zatoc.w<<=1;
            rejd= zatoc.H;
        }
-       else if(zatoc.sigw < -(MIN))
+       else if(zatoc.sigw < -(MINHL))
        {
-           OSA= 0;
-           VLEVO=0;
-           VPRAVO=1;
+           knipl.OSA= 0;
+           knipl.VLEVO=0;
+           knipl.VPRAVO=1;
            zatoc.sigw= -zatoc.sigw;
            zatoc.w<<=1;
            rejd = zatoc.H;
        }
        else
        {
-           OSA= 1;
+           knipl.OSA= 1;
+           knipl.VLEVO=0;
+           knipl.VPRAVO=0;
+           rejd=0;
        }
-       STOP= 0;
+       knipl.CENTER= knipl.OSA & knipl.HLADINA;
        if(BRZDENI)
        {
            BRZDA_L=1;
            BRZDA_R=1;
            countPWM(NEJVETSI);
-           setPWM1();
-           setPWM2(); 
+           setPWM_R();
+           setPWM_L(); 
        }
-       else 
-       if(BRZDAPRE && BRZDA)
-       {
-           STOP=1;
+       else
+       if(kniplpre.CENTER)
+       {    
+         if(knipl.CENTER)
+         {
+           OTACENI= 0;
+           JIZDA=0;
            BRZDA_L=1;
            BRZDA_R=1;
            countPWM(SILNA);
-           setPWM1();
-           setPWM2(); 
+           setPWM_R();
+           setPWM_L();
+         }
+         else
+         if(knipl.HLADINA)
+         {
+            OTACENI = 1;
+            PRODLEVA=1;   
+            cekej= CEKINI;
+            BRZDA_L=0;
+            BRZDA_R=0;
+            VZAD_R= 0;
+            VZAD_L= 0;     
+            countPWM(0);
+            setPWM_R();
+            setPWM_L();
+            STOP=0;
+         }        
+         else  
+        // if(!knipl.CENTER)
+         {
+             JIZDA= 1;
+             PRODLEVA=1;   
+             cekej= CEKINI;
+             BRZDA_L=0;
+             BRZDA_R=0;
+             VZAD_R= 0;
+             VZAD_L= 0;   
+             countPWM(0);
+             setPWM_R();
+             setPWM_L();
+             STOP=0;
+             
+         }
        }
        else
-       if(OSAPRE && OSA)
+       if(OTACENI)
        {
-           BRZDA_L=0;
-           BRZDA_R=0;
-           countPWM(rychlost);
-           setPWM1();
-           setPWM2();
-       }    
-       else
-       if (VPRAVOPRE && VPRAVO)
-       {
-           BRZDA_L=0;
-           BRZDA_R=1;
-           countPWM(rychlost);  //jet vlevo
-           setPWM2();
-           countPWM(rejd);      //brzdit vpravo
-           setPWM1();
+           if(knipl.OSA)
+           {
+               OTACENI= 0;
+               JIZDA=0;
+               STOP=1;
+               BRZDA_L=1;
+               BRZDA_R=1;
+               countPWM(SILNA);
+               setPWM_R();
+               setPWM_L(); 
+           }
+           else
+           if(cekej==EDGECEK)
+           {
+             VZAD_R= 1;
+             VZAD_L= 1;  
+           }
+           else
+           if(!PRODLEVA)    
+           {
+            countPWM(rejd);
+            setPWM_R();
+            setPWM_L();            
+            if(knipl.VPRAVO)
+            {VZAD_R=1;
+             VZAD_L= 0;            
+            }
+            else
+            {VZAD_R= 0;
+             VZAD_L= 1;
+            }
+          }
        }
-       else if (VLEVOPRE && VLEVO )
+       else
+       if(JIZDA)
        {
+         if(knipl.HLADINA)
+         {
+               JIZDA= 0;
+               OTACENI= 0;
+               STOP=1;
+               BRZDA_L=1;
+               BRZDA_R=1;
+               countPWM(SILNA);
+               setPWM_L();
+               setPWM_R(); 
+               KMR=0;
+               KML=0;
+         } 
+         else
+         if(cekej==EDGECEK)
+         {
+               if(KMR)
+               {
+                 VZAD_R= 1;
+                 KMR=0;
+               }
+               else
+               if(KML)
+               {
+                 VZAD_L= 1;
+                 KML=0;
+               }
+               else
+               {
+                     VZAD_R= 1;
+                     VZAD_L= 1;                       
+               }               
+         }
+         else           
+         if(knipl.OSA)
+         {
+             if(kniplpre.VPRAVO)
+             {
+              KMR = 1;
+              PRODLEVA=1;   
+              cekej= CEKINI;
+              BRZDA_L=0;
+              BRZDA_R=0;
+              VZAD_R= 0;   
+              countPWM(0);
+              setPWM_R();              
+             }
+             
+             else
+             if(kniplpre.VLEVO)
+             {
+              KML = 1;
+              PRODLEVA=1;   
+              cekej= CEKINI;
+              BRZDA_L=0;
+              BRZDA_R=0;
+              VZAD_L= 0;     
+              countPWM(0);
+              setPWM_L();              
+             }
+            
+             else 
+             if(!PRODLEVA)
+             {
+                 countPWM(rychlost);
+                 setPWM_R();
+                 setPWM_L(); 
+                 if(knipl.VPREDU)
+                 {
+                     VZAD_R= 0;
+                     VZAD_L= 0;                       
+                 }
+                 
+             }                 
+         }
+         else
+         if(!PRODLEVA)  
+         {    
+            if(knipl.VPRAVO)
+            {
+                BRZDA_L=0;
+                BRZDA_R=1;
+                countPWM(rejd);
+                setPWM_R();
+                countPWM(rychlost);
+                setPWM_L();       
+            }
+            else
+            if(knipl.VLEVO)
+            {
+                 BRZDA_L=1;
+                 BRZDA_R=0;
+                 countPWM(rejd);
+                 setPWM_L();
+                 countPWM(rychlost);
+                 setPWM_R();       
+           }  
+         }    
+       }
+       else
+       if(STOP)
+       {
+           OTACENI= 0;
+           JIZDA=0;
            BRZDA_L=1;
-           BRZDA_R=0;
-           countPWM(rejd);
-           setPWM2();
-           countPWM(rychlost);
-           setPWM1();
+           BRZDA_R=1;
+           countPWM(SILNA);
+           setPWM_R();
+           setPWM_L();
        }
-       OSAPRE= OSA;
-       BRZDAPRE = BRZDA;
-       VPRAVOPRE = VPRAVO;
-       VLEVOPRE = VLEVO;      
+       kniplpre.B= knipl.B;   
 }
 
 
@@ -256,6 +436,7 @@ int main(int argc, char** argv)
    PORTA= 0b00000000;
    OPTION_REGbits.nRBPU=0;// pull up
    OPTION_REGbits.PSA=0;// timer0 prescaller
+   OPTION_REGbits.PS=0b110;////T0 prescaller=128, fT0= cca 60Hz
    TRISA= 0b11100000;  
    CCPR2L=0;
    CCPR1L=0;
@@ -278,7 +459,7 @@ int main(int argc, char** argv)
    CREN=1;		/*povoli prijem*/ 
    kniplyfil.w= 0x8000;
    kniplxfil.w= 0x8000;
-   BRZDAPRE=1;
+   STOP=1;
    vystupy();
    //infinited cycle
    while(1)
@@ -401,10 +582,10 @@ int main(int argc, char** argv)
         else
         if(COMOK)               //spravna komunikace
         {
-            if((timled.B & 0x7)==0)
+            if((timled.B & 0x0f)==0)
                 LEDC=1;
         }
-        /*
+        
         else
         if(vadnych <= ERRMAX)   // komunikace, ale spatna
         {
@@ -414,7 +595,13 @@ int main(int argc, char** argv)
         else
         if(timled.B==0)//
              LEDC=1; //bez komunikace blikne 1xza 8s 
-         *          */
+        if(PRODLEVA)
+        {
+            cekej--;
+            if(cekej <=0)
+                PRODLEVA=0;
+        }
+                   
        }  
    
   }  
