@@ -32,12 +32,12 @@
 #define PWMAX      0x40
 //#define ERRMAX      10
 #define ERRMAX      250
-#define MIN      0x1200     // osa y pro 0,7V min. akcelerator 
-#define MINHL    0x1000     // hladina (osa x) uzsí ne? y kvuli 45°  
+#define MIN      0x1100     // osa y pro 0,7V min. akcelerator 
+#define MINHL    0x300     // hladina (osa x) uzsí nez y kvuli 45°  
 #define SILNA ((0x100 * 83) / 100)  //85% PWM
 #define NEJVETSI (0xff)     //100% PWM
 #define CEKINI (0x09) //pausa brzdy asi 0,15s
-#define EDGECEK (0x03) //puls asi 0,3s
+#define EDGECEK (0x03) //puls asi 0,03s
 
 
         //16bit. slovo w=[H,L]
@@ -84,7 +84,7 @@ union
       uint8_t       : 1; 
     };
 }
-knipl,kniplpre;  
+knipl,kniplpre, kniplact, kniplmin;  
 
 typedef union
 {
@@ -163,56 +163,58 @@ inline void vystupy(void)   //ridi vystupy
        if(nastav(&res, state.RES ))
           RESP= !RESP;
        jizda.sigw = (int16_t)(kniplxfil.w - 0x8000);//poloha kniplu jako int16_t, + =vpred, -=vzad
-       if(jizda.sigw > MIN)
+       if(jizda.sigw > MINHL)
        {
-            knipl.HLADINA= 0;
-            knipl.VPREDU= 1;
-            knipl.VZADU= 0;
+            kniplact.HLADINA= 0;
+            kniplact.VPREDU= 1;
+            kniplact.VZADU= 0;
             jizda.w<<=1;
             rychlost= jizda.H;
        }
-       else if(jizda.sigw < -(MIN))
+       else if(jizda.sigw < -(MINHL))
        {
-           knipl.HLADINA= 0;
-           knipl.VPREDU= 0;
-           knipl.VZADU= 1;
+           kniplact.HLADINA= 0;
+           kniplact.VPREDU= 0;
+           kniplact.VZADU= 1;
            jizda.sigw= -jizda.sigw;
            jizda.w<<=1;
            rychlost= jizda.H;   //max. 0xff
        }
        else
        {
-           knipl.HLADINA= 1;
-           knipl.VPREDU= 0;
-           knipl.VZADU= 0;
+           kniplact.HLADINA= 1;
+           kniplact.VPREDU= 0;
+           kniplact.VZADU= 0;
            rychlost= 0;
        }
        zatoc.sigw = (int16_t)(kniplyfil.w - 0x8000);    //poloha kniplu zataceni + = vlevo, -= vpravo
-       if(zatoc.sigw > MINHL)
+       if(zatoc.sigw > (int16_t)(MIN+ (jizda.w >> 4)))
        {
-           knipl.OSA= 0;
-           knipl.VPRAVO=0;
-           knipl.VLEVO=1;
+           kniplact.OSA= 0;
+           kniplact.VPRAVO=0;
+           kniplact.VLEVO=1;
            zatoc.w<<=1;
            rejd= zatoc.H;
        }
-       else if(zatoc.sigw < -(MINHL))
+       else if(zatoc.sigw < (int16_t)(-(MIN+ (jizda.w >> 4))))
        {
-           knipl.OSA= 0;
-           knipl.VLEVO=0;
-           knipl.VPRAVO=1;
+           kniplact.OSA= 0;
+           kniplact.VLEVO=0;
+           kniplact.VPRAVO=1;
            zatoc.sigw= -zatoc.sigw;
            zatoc.w<<=1;
            rejd = zatoc.H;
        }
        else
        {
-           knipl.OSA= 1;
-           knipl.VLEVO=0;
-           knipl.VPRAVO=0;
+           kniplact.OSA= 1;
+           kniplact.VLEVO=0;
+           kniplact.VPRAVO=0;
            rejd=0;
        }
-       knipl.CENTER= knipl.OSA & knipl.HLADINA;
+       kniplact.CENTER= kniplact.OSA & kniplact.HLADINA;
+       if(kniplmin.B== kniplact.B)
+           knipl.B= kniplact.B;  
        if(BRZDENI)
        {
            BRZDA_L=1;
@@ -415,7 +417,9 @@ inline void vystupy(void)   //ridi vystupy
            setPWM_R();
            setPWM_L();
        }
-       kniplpre.B= knipl.B;   
+        
+       kniplmin.B= kniplact.B;
+       kniplpre.B= knipl.B;
 }
 
 
@@ -460,6 +464,7 @@ int main(int argc, char** argv)
    kniplyfil.w= 0x8000;
    kniplxfil.w= 0x8000;
    STOP=1;
+   knipl.CENTER= kniplpre.CENTER= kniplact.CENTER= kniplmin.CENTER=1;
    vystupy();
    //infinited cycle
    while(1)
